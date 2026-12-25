@@ -32,20 +32,7 @@ func GetLoopConfig(ctx context.Context, processContext process_ctrl.ProcessConte
 	if !matchLoop(currentState) {
 		return nil
 	}
-	// Extract underlying AbstractTaskState pointer safely
-	var task *state.AbstractTaskState
-	switch s := currentState.(type) {
-	case *state.ServiceTaskStateImpl:
-		task = s.AbstractTaskState
-	case *state.ScriptTaskStateImpl:
-		task = s.AbstractTaskState
-	case *state.SubStateMachineImpl:
-		if s.ServiceTaskStateImpl != nil {
-			task = s.ServiceTaskStateImpl.AbstractTaskState
-		}
-	default:
-		return nil
-	}
+	task := state.GetTaskState(currentState)
 	if task == nil || task.Loop() == nil {
 		return nil
 	}

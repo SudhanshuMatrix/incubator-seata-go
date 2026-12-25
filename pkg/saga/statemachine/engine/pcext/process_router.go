@@ -92,6 +92,10 @@ func (s *StateMachineProcessRouter) Route(ctx context.Context, processContext pr
 		return instruction, nil
 	}()
 
+	if exception != nil {
+		return nil, exception
+	}
+
 	if interceptors == nil || len(executedInterceptors) == 0 {
 		for i := len(executedInterceptors) - 1; i >= 0; i-- {
 			err := executedInterceptors[i].PostRoute(ctx, processContext, instruction, exception)

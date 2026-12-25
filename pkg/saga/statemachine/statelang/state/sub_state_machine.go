@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/constant"
+	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/statelang"
 )
 
 type SubStateMachine interface {
@@ -38,9 +39,11 @@ type SubStateMachineImpl struct {
 }
 
 func NewSubStateMachineImpl() *SubStateMachineImpl {
-	return &SubStateMachineImpl{
+	s := &SubStateMachineImpl{
 		ServiceTaskStateImpl: NewServiceTaskStateImpl(),
 	}
+	s.SetType(constant.StateTypeSubStateMachine)
+	return s
 }
 
 func (s *SubStateMachineImpl) StateMachineName() string {
@@ -57,6 +60,18 @@ func (s *SubStateMachineImpl) CompensateStateImpl() TaskState {
 
 func (s *SubStateMachineImpl) SetCompensateStateImpl(compensateState TaskState) {
 	s.compensateState = compensateState
+	if compensateState != nil {
+		compensateState.SetStateMachine(s.StateMachine())
+	}
+}
+
+// SetStateMachine also binds the generated compensation definition, which is
+// executed as a temporary state and is not in the machine's named state map.
+func (s *SubStateMachineImpl) SetStateMachine(machine statelang.StateMachine) {
+	s.ServiceTaskStateImpl.SetStateMachine(machine)
+	if s.compensateState != nil {
+		s.compensateState.SetStateMachine(machine)
+	}
 }
 
 type CompensateSubStateMachineState interface {

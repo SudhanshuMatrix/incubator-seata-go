@@ -230,15 +230,13 @@ func (s *StateLogStore) RecordStateMachineFinished(ctx context.Context, machineI
 
 	// If compensation ran, reconcile compensation status from DB state list to align with Java semantics
 	if list, err := s.GetStateInstanceListByMachineInstanceId(machineInstance.ID()); err == nil && len(list) > 0 {
-		compSeen := false
+		latest := statelang.LatestCompensationStates(list)
+		compSeen := len(latest) > 0
 		compAllSU := true
-		for _, si := range list {
-			if si.StateIDCompensatedFor() != "" {
-				compSeen = true
-				if si.Status() != statelang.SU {
-					compAllSU = false
-					break
-				}
+		for _, si := range latest {
+			if si.Status() != statelang.SU {
+				compAllSU = false
+				break
 			}
 		}
 		if compSeen {
@@ -271,9 +269,7 @@ func (s *StateLogStore) RecordStateMachineFinished(ctx context.Context, machineI
 	if err != nil {
 		return err
 	}
-	if len(serializedError) > 0 {
-		machineInstance.SetSerializedError(serializedError)
-	}
+	machineInstance.SetSerializedError(serializedError)
 
 	affected, err := ExecuteUpdate(s.db, s.recordStateMachineFinishedSql, execStateMachineInstanceStatementForUpdate, machineInstance)
 	if err != nil {
@@ -318,6 +314,7 @@ func (s *StateLogStore) RecordStateMachineFinished(ctx context.Context, machineI
 					compensationStatus.String = string(machineInstance.CompensationStatus())
 				}
 				// end_time, excep, end_params, status, compensation_status, is_running, gmt_updated, id
+				updated := time.Now()
 				affectedFallback, errFallback := s.db.Exec(noWhereSql,
 					machineInstance.EndTime(),
 					serializedError,
@@ -325,7 +322,7 @@ func (s *StateLogStore) RecordStateMachineFinished(ctx context.Context, machineI
 					machineInstance.Status(),
 					compensationStatus,
 					machineInstance.IsRunning(),
-					time.Now(),
+					updated,
 					machineInstance.ID(),
 				)
 				if errFallback != nil {
@@ -340,14 +337,11 @@ func (s *StateLogStore) RecordStateMachineFinished(ctx context.Context, machineI
 						machineInstance.ID())
 				}
 				// reflect latest update time locally to avoid timeout false positives
-				machineInstance.SetUpdatedTime(time.Now())
+				machineInstance.SetUpdatedTime(updated)
 			}
 		} else {
 			log.Debugf("StateMachineInstance[%s] finish update affected 0 rows and reload failed; skipping retry", machineInstance.ID())
 		}
-	} else {
-		// reflect latest update time locally to avoid timeout false positives
-		machineInstance.SetUpdatedTime(time.Now())
 	}
 
 	// check if timeout or else report transaction finished
@@ -419,23 +413,50 @@ func (s *StateLogStore) reportTransactionFinished(ctx context.Context, machineIn
 
 func (s *StateLogStore) getGlobalTransaction(ctx context.Context, machineInstance statelang.StateMachineInstance, context process_ctrl.ProcessContext) (*tm.GlobalTransaction, error) {
 	globalTransaction, ok := context.GetVariable(constant.VarNameGlobalTx).(*tm.GlobalTransaction)
-	if ok {
+	if ok && globalTransaction != nil {
 		return globalTransaction, nil
 	}
 
-	var xid string
-	parentId := machineInstance.ParentID()
-	if parentId == "" {
-		xid = machineInstance.ID()
-	} else {
-		xid = parentId[:strings.LastIndex(parentId, constant.SeperatorParentId)]
+	xid, err := s.rootMachineInstanceID(machineInstance)
+	if err != nil {
+		return nil, err
 	}
-	globalTransaction, err := s.sagaTransactionalTemplate.ReloadTransaction(ctx, xid)
+	if s.sagaTransactionalTemplate == nil {
+		return nil, errors.New("saga transactional template is not initialized")
+	}
+	globalTransaction, err = s.sagaTransactionalTemplate.ReloadTransaction(ctx, xid)
 	if err != nil {
 		return nil, err
 	}
 	context.SetVariable(constant.VarNameGlobalTx, globalTransaction)
 	return globalTransaction, nil
+}
+
+// Nested machine IDs are local execution IDs. Follow persisted parent links to
+// the root before reloading the coordinator transaction, including after restart.
+func (s *StateLogStore) rootMachineInstanceID(instance statelang.StateMachineInstance) (string, error) {
+	visited := make(map[string]bool)
+	for instance.ParentID() != "" {
+		parent := instance.ParentID()
+		separator := strings.LastIndex(parent, constant.SeperatorParentId)
+		if separator <= 0 || separator == len(parent)-1 {
+			return "", fmt.Errorf("invalid parent state execution ID: %s", parent)
+		}
+		parentID := parent[:separator]
+		if visited[parentID] {
+			return "", fmt.Errorf("cycle in state machine parent links: %s", parentID)
+		}
+		visited[parentID] = true
+		var err error
+		instance, err = SelectOne(s.db, s.getStateMachineInstanceByIdSql, scanRowsToStateMachineInstance, parentID)
+		if err != nil {
+			return "", err
+		}
+		if instance == nil {
+			return "", fmt.Errorf("parent state machine %s does not exist", parentID)
+		}
+	}
+	return instance.ID(), nil
 }
 
 func (s *StateLogStore) RecordStateMachineRestarted(ctx context.Context, machineInstance statelang.StateMachineInstance,
@@ -487,7 +508,11 @@ func (s *StateLogStore) RecordStateStarted(ctx context.Context, stateInstance st
 			stateInstance.SetID(stateInstance.StateIDRetriedFor())
 		} else {
 			// generate id by default
-			stateInstance.SetID(s.generateRetryStateInstanceId(stateInstance))
+			id, err := s.generateRetryStateInstanceId(stateInstance)
+			if err != nil {
+				return err
+			}
+			stateInstance.SetID(id)
 		}
 	} else if stateInstance.StateIDCompensatedFor() != "" {
 		// if this state is for compensation, do not register branch
@@ -540,7 +565,7 @@ func (s *StateLogStore) isUpdateMode(stateInstance statelang.StateInstance, cont
 	if err != nil {
 		return false, err
 	}
-	taskState, _ := instructionState.(*state.AbstractTaskState)
+	taskState := state.GetTaskState(instructionState)
 	stateMachine := stateInstance.StateMachineInstance().StateMachine()
 
 	if stateInstance.StateIDRetriedFor() != "" {
@@ -569,20 +594,23 @@ func (s *StateLogStore) isUpdateMode(stateInstance statelang.StateInstance, cont
 	return false, nil
 }
 
-func (s *StateLogStore) generateRetryStateInstanceId(stateInstance statelang.StateInstance) string {
-	originalStateInstId := stateInstance.StateIDRetriedFor()
-	maxIndex := 1
-	machineInstance := stateInstance.StateMachineInstance()
-	originalStateInst := machineInstance.State(originalStateInstId)
-	for originalStateInst.StateIDRetriedFor() != "" {
-		originalStateInst = machineInstance.State(originalStateInst.StateIDRetriedFor())
-		idIndex := s.getIdIndex(originalStateInst.ID(), ".")
-		if idIndex > maxIndex {
-			maxIndex = idIndex
-		}
-		originalStateInstId = originalStateInst.ID()
+func (s *StateLogStore) generateRetryStateInstanceId(stateInstance statelang.StateInstance) (string, error) {
+	original, err := s.findOutOriginalStateInstanceOfRetryState(stateInstance)
+	if err != nil {
+		return "", err
 	}
-	return fmt.Sprintf("%s.%d", originalStateInstId, maxIndex)
+	prefix := original.ID() + "."
+	maxIndex := 0
+	for _, previous := range stateInstance.StateMachineInstance().StateList() {
+		if previous == nil || !strings.HasPrefix(previous.ID(), prefix) {
+			continue
+		}
+		index, err := strconv.Atoi(strings.TrimPrefix(previous.ID(), prefix))
+		if err == nil && index > maxIndex {
+			maxIndex = index
+		}
+	}
+	return fmt.Sprintf("%s%d", prefix, maxIndex+1), nil
 }
 
 func (s *StateLogStore) generateCompensateStateInstanceId(stateInstance statelang.StateInstance, isUpdateMode bool) string {
@@ -769,41 +797,32 @@ func (s *StateLogStore) RecordStateFinished(ctx context.Context, stateInstance s
 }
 
 func (s *StateLogStore) branchReport(ctx context.Context, stateInstance statelang.StateInstance, context process_ctrl.ProcessContext) error {
+	if cfg, ok := context.GetVariable(constant.VarNameStateMachineConfig).(engine.StateMachineConfig); ok && !cfg.IsSagaBranchRegisterEnable() {
+		return nil
+	}
 
 	var branchStatus branch.BranchStatus
-	// find out the original state instance, only the original state instance is registered on the server,
-	// and its status should be reported.
+	// Persistence mode does not change the branch registered with the TC.
+	// Resolve retry ancestry for both forward and compensation reports.
 	var originalStateInst statelang.StateInstance
-	if stateInstance.StateIDRetriedFor() != "" {
-		isUpdateMode, err := s.isUpdateMode(stateInstance, context)
-		if err != nil {
-			return err
+	var err error
+	if stateInstance.StateIDCompensatedFor() != "" {
+		originalStateInst, err = s.findOutOriginalStateInstanceOfCompensateState(stateInstance)
+		if stateInstance.Status() == statelang.SU {
+			branchStatus = branch.BranchStatusPhasetwoRollbacked
+		} else if stateInstance.Status() == statelang.FA || stateInstance.Status() == statelang.UN {
+			branchStatus = branch.BranchStatusPhasetwoRollbackFailedRetryable
 		}
-
-		if isUpdateMode {
-			originalStateInst = stateInstance
-		} else {
-			originalStateInst = s.findOutOriginalStateInstanceOfRetryState(stateInstance)
-		}
-
-		if statelang.SU == stateInstance.Status() {
+	} else if stateInstance.StateIDRetriedFor() != "" {
+		originalStateInst, err = s.findOutOriginalStateInstanceOfRetryState(stateInstance)
+		if stateInstance.Status() == statelang.SU {
 			branchStatus = branch.BranchStatusPhasetwoCommitted
-		} else if statelang.FA == stateInstance.Status() || statelang.UN == stateInstance.Status() {
+		} else if stateInstance.Status() == statelang.FA || stateInstance.Status() == statelang.UN {
 			branchStatus = branch.BranchStatusPhaseoneFailed
-		} else {
-			branchStatus = branch.BranchStatusUnknown
 		}
-	} else if stateInstance.StateIDCompensatedFor() != "" {
-		isUpdateMode, err := s.isUpdateMode(stateInstance, context)
-		if err != nil {
-			return err
-		}
-
-		if isUpdateMode {
-			originalStateInst = stateInstance.StateMachineInstance().StateMap()[stateInstance.StateIDCompensatedFor()]
-		} else {
-			originalStateInst = s.findOutOriginalStateInstanceOfCompensateState(stateInstance)
-		}
+	}
+	if err != nil {
+		return err
 	}
 
 	if originalStateInst == nil {
@@ -824,7 +843,6 @@ func (s *StateLogStore) branchReport(ctx context.Context, stateInstance statelan
 		}
 	}
 
-	var err error
 	defer func() {
 		if err != nil {
 			log.Errorf("Report branch status to server error:%s, StateMachine:%s, StateName:%s, XID:%s, branchId:%s, branchStatus:%s, err:%v",
@@ -899,22 +917,35 @@ func (s *StateLogStore) branchReport(ctx context.Context, stateInstance statelan
 	return nil
 }
 
-func (s *StateLogStore) findOutOriginalStateInstanceOfRetryState(stateInstance statelang.StateInstance) statelang.StateInstance {
-	stateMap := stateInstance.StateMachineInstance().StateMap()
-	originalStateInst := stateMap[stateInstance.StateIDRetriedFor()]
-	for originalStateInst.StateIDRetriedFor() != "" {
-		originalStateInst = stateMap[stateInstance.StateIDRetriedFor()]
-	}
-	return originalStateInst
+func (s *StateLogStore) findOutOriginalStateInstanceOfRetryState(stateInstance statelang.StateInstance) (statelang.StateInstance, error) {
+	return s.originalStateInstance(stateInstance, stateInstance.StateIDRetriedFor())
 }
 
-func (s *StateLogStore) findOutOriginalStateInstanceOfCompensateState(stateInstance statelang.StateInstance) statelang.StateInstance {
-	stateMap := stateInstance.StateMachineInstance().StateMap()
-	originalStateInst := stateMap[stateInstance.StateIDCompensatedFor()]
-	for originalStateInst.StateIDRetriedFor() != "" {
-		originalStateInst = stateMap[stateInstance.StateIDRetriedFor()]
+func (s *StateLogStore) findOutOriginalStateInstanceOfCompensateState(stateInstance statelang.StateInstance) (statelang.StateInstance, error) {
+	return s.originalStateInstance(stateInstance, stateInstance.StateIDCompensatedFor())
+}
+
+func (s *StateLogStore) originalStateInstance(stateInstance statelang.StateInstance, id string) (statelang.StateInstance, error) {
+	machine := stateInstance.StateMachineInstance()
+	if machine == nil {
+		return nil, errors.New("state machine instance is required to resolve retry links")
 	}
-	return originalStateInst
+	seen := make(map[string]bool)
+	for {
+		if seen[id] {
+			return nil, fmt.Errorf("cycle in state retry links: %s", id)
+		}
+		seen[id] = true
+		original := machine.State(id)
+		if original == nil {
+			return nil, fmt.Errorf("original state instance %s does not exist", id)
+		}
+		next := original.StateIDRetriedFor()
+		if next == "" || next == original.ID() {
+			return original, nil
+		}
+		id = next
+	}
 }
 
 func (s *StateLogStore) GetStateMachineInstance(stateMachineInstanceId string) (statelang.StateMachineInstance, error) {
@@ -1031,7 +1062,7 @@ func (s *StateLogStore) GetStateInstanceListByMachineInstanceId(stateMachineInst
 		if tempStateInstance.StateIDCompensatedFor() != "" {
 			s.putLastStateToMap(compensatedStateMap, tempStateInstance, tempStateInstance.StateIDCompensatedFor())
 		} else {
-			if tempStateInstance.StateIDRetriedFor() != "" {
+			if tempStateInstance.StateIDRetriedFor() != "" && tempStateInstance.StateIDRetriedFor() != tempStateInstance.ID() {
 				s.putLastStateToMap(retriedStateMap, tempStateInstance, tempStateInstance.StateIDRetriedFor())
 			}
 			originStateMap[tempStateInstance.ID()] = tempStateInstance
@@ -1115,13 +1146,16 @@ func (s *StateLogStore) GetSagaTransactionalTemplate() sagaTm.SagaTransactionalT
 }
 
 func execStateMachineInstanceStatementForInsert(obj statelang.StateMachineInstance, stmt *sql.Stmt) (int64, error) {
+	// An absent business key must remain SQL NULL so the unique key falls
+	// back to the execution ID for every parent and child instance.
+	businessKey := sql.NullString{String: obj.BusinessKey(), Valid: obj.BusinessKey() != ""}
 	result, err := stmt.Exec(
 		obj.ID(),
 		obj.MachineID(),
 		obj.TenantID(),
 		obj.ParentID(),
 		obj.StartedTime(),
-		obj.BusinessKey(),
+		businessKey,
 		obj.SerializedStartParams(),
 		obj.IsRunning(),
 		obj.Status(),
@@ -1145,6 +1179,7 @@ func execStateMachineInstanceStatementForUpdate(obj statelang.StateMachineInstan
 		compensationStatus.String = string(obj.CompensationStatus())
 	}
 
+	updated := time.Now()
 	result, err := stmt.Exec(
 		obj.EndTime(),
 		serializedError,
@@ -1152,7 +1187,7 @@ func execStateMachineInstanceStatementForUpdate(obj statelang.StateMachineInstan
 		obj.Status(),
 		compensationStatus,
 		obj.IsRunning(),
-		time.Now(),
+		updated,
 		obj.ID(),
 		obj.UpdatedTime(),
 	)
@@ -1160,6 +1195,9 @@ func execStateMachineInstanceStatementForUpdate(obj statelang.StateMachineInstan
 		return 0, err
 	}
 	rowsAffected, err := result.RowsAffected()
+	if err == nil && rowsAffected > 0 {
+		obj.SetUpdatedTime(updated)
+	}
 	return rowsAffected, err
 }
 

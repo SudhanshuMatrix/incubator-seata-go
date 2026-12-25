@@ -20,9 +20,7 @@ package pcext
 import (
 	"context"
 	"errors"
-	"reflect"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/sync/semaphore"
@@ -76,18 +74,16 @@ func EndStateMachine(ctx context.Context, processContext process_ctrl.ProcessCon
 		return err
 	}
 
-	// Reconcile compensation status using executed compensation states to align with Java semantics
-	// If there are compensation states and all succeeded, override to SU. If any failed/unknown, mark UN.
-	// This guards against edge cases where holder/stack visibility causes FA.
-	compSeen := false
+	// A compensation retry replaces the previous attempt for the same forward
+	// execution. Historical failures must not hide a successful retry, while a
+	// latest failed attempt must not be mistaken for successful compensation.
+	latestCompensations := statelang.LatestCompensationStates(stateMachineInstance.StateList())
+	compSeen := len(latestCompensations) > 0
 	compAllSU := true
-	for _, si := range stateMachineInstance.StateList() {
-		if si.StateIDCompensatedFor() != "" {
-			compSeen = true
-			if si.Status() != statelang.SU {
-				compAllSU = false
-				break
-			}
+	for _, instance := range latestCompensations {
+		if instance.Status() != statelang.SU {
+			compAllSU = false
+			break
 		}
 	}
 	if compSeen {
@@ -96,8 +92,8 @@ func EndStateMachine(ctx context.Context, processContext process_ctrl.ProcessCon
 			stateMachineInstance.SetCompensationStatus(statelang.SU)
 			// In Java semantics, compensation success with Fail end yields final machine status FA
 			stateMachineInstance.SetStatus(statelang.FA)
-		} else if stateMachineInstance.CompensationStatus() == "" || stateMachineInstance.CompensationStatus() == statelang.RU {
-			log.Debugf("Compensation states contain non-SU, marking compensation_status UN for [%s]", stateMachineInstance.ID())
+		} else {
+			log.Debugf("Latest compensation attempts contain non-SU, marking compensation_status UN for [%s]", stateMachineInstance.ID())
 			stateMachineInstance.SetCompensationStatus(statelang.UN)
 		}
 	} else {
@@ -153,37 +149,13 @@ func EndStateMachine(ctx context.Context, processContext process_ctrl.ProcessCon
 }
 
 func HandleException(processContext process_ctrl.ProcessContext, abstractTaskState *state.AbstractTaskState, err error) {
-	catches := abstractTaskState.Catches()
-	for _, exceptionMatch := range catches {
-		exceptions := exceptionMatch.Exceptions()
-		exceptionTypes := exceptionMatch.ExceptionTypes()
-		if len(exceptions) != 0 {
-			if exceptionTypes == nil {
-				lock, _ := processContext.GetVariable(constant.VarNameProcessContextMutexLock).(*sync.Mutex)
-				if lock != nil {
-					lock.Lock()
-					defer lock.Unlock()
-				}
-				if exceptionMatch.ExceptionTypes() == nil {
-					errorType := reflect.TypeOf(errors.New(""))
-					for range exceptions {
-						exceptionTypes = append(exceptionTypes, errorType)
-					}
-					exceptionMatch.SetExceptionTypes(exceptionTypes)
-				} else {
-					exceptionTypes = exceptionMatch.ExceptionTypes()
-				}
-			}
-		}
-
-		for i := range exceptionTypes {
-			if reflect.TypeOf(err) == exceptionTypes[i] {
-				// HACK: we can not get error type in config file during runtime, so we use exception str
-				if strings.Contains(err.Error(), exceptions[i]) {
-					hierarchicalProcessContext := processContext.(process_ctrl.HierarchicalProcessContext)
-					hierarchicalProcessContext.SetVariable(constant.VarNameCurrentExceptionRoute, exceptionMatch.Next())
-					return
-				}
+	// Configured exception names are matched against error text in Go.
+	// Concrete wrappers must not change whether a configured Catch applies.
+	for _, exceptionMatch := range abstractTaskState.Catches() {
+		for _, pattern := range exceptionMatch.Exceptions() {
+			if strings.Contains(err.Error(), pattern) {
+				processContext.SetVariable(constant.VarNameCurrentExceptionRoute, exceptionMatch.Next())
+				return
 			}
 		}
 	}

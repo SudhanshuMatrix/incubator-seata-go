@@ -57,6 +57,9 @@ func (p *JSONConfigParser) Parse(configContent []byte) (*statemachine.StateMachi
 		return nil, fmt.Errorf("failed to unmarshal JSON config to struct: %w", err)
 	}
 
+	if err := applyPersistenceFlags(k, &stateMachineObject); err != nil {
+		return nil, err
+	}
 	return &stateMachineObject, nil
 }
 
@@ -81,6 +84,9 @@ func (p *YAMLConfigParser) Parse(configContent []byte) (*statemachine.StateMachi
 		return nil, fmt.Errorf("failed to unmarshal YAML config to struct: %w", err)
 	}
 
+	if err := applyPersistenceFlags(k, &stateMachineObject); err != nil {
+		return nil, err
+	}
 	return &stateMachineObject, nil
 }
 
@@ -137,4 +143,28 @@ func (p *StateMachineConfigParser) Parse(content []byte) (*statemachine.StateMac
 	}
 
 	return parser.Parse(content)
+}
+
+// koanf's default decoder matches struct field names, so the field names
+// remain supported legacy aliases. Declared Is-prefixed configuration keys
+// take precedence, including explicit false values.
+func applyPersistenceFlags(k *koanf.Koanf, machine *statemachine.StateMachineObject) error {
+	for _, flag := range []struct {
+		name   string
+		target *bool
+	}{
+		{"IsPersist", &machine.Persist},
+		{"IsRetryPersistModeUpdate", &machine.RetryPersistModeUpdate},
+		{"IsCompensatePersistModeUpdate", &machine.CompensatePersistModeUpdate},
+	} {
+		if !k.Exists(flag.name) {
+			continue
+		}
+		value, ok := k.Get(flag.name).(bool)
+		if !ok {
+			return fmt.Errorf("%s must be a boolean", flag.name)
+		}
+		*flag.target = value
+	}
+	return nil
 }

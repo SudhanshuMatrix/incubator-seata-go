@@ -53,7 +53,7 @@ func (s SubStateMachineParser) Parse(stateName string, stateMap map[string]inter
 	if err != nil {
 		return nil, err
 	}
-	subStateMachineImpl.SetName(stateMachineName)
+	subStateMachineImpl.SetStateMachineName(stateMachineName)
 
 	if subStateMachineImpl.CompensateState() == "" {
 		// build default SubStateMachine compensate state
@@ -66,6 +66,10 @@ func (s SubStateMachineParser) Parse(stateName string, stateMap map[string]inter
 		if !ok {
 			return nil, errors.New(fmt.Sprintf("State [name:%s] has wrong compensateState type", stateName))
 		}
+		// The generated name must survive parsing the definition again during
+		// recovery, unlike the constructor's random stand-alone identity.
+		compensateStateImpl.SetName(constant.CompensateSubMachineStateNamePrefix + stateName)
+		state.GetTaskState(compensateState).SetInput(append([]interface{}(nil), subStateMachineImpl.Input()...))
 		subStateMachineImpl.SetCompensateStateImpl(compensateStateImpl)
 		subStateMachineImpl.SetCompensateState(compensateStateImpl.Name())
 	}

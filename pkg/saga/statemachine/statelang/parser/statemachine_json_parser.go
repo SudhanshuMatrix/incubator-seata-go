@@ -51,6 +51,8 @@ func (stateMachineParser JSONStateMachineParser) Parse(content string) (statelan
 	stateMachine.SetVersion(stateMachineJsonObject.Version)
 	stateMachine.SetStartState(stateMachineJsonObject.StartState)
 	stateMachine.SetPersist(stateMachineJsonObject.Persist)
+	stateMachine.SetRetryPersistModeUpdate(stateMachineJsonObject.RetryPersistModeUpdate)
+	stateMachine.SetCompensatePersistModeUpdate(stateMachineJsonObject.CompensatePersistModeUpdate)
 
 	if stateMachineJsonObject.Type != "" {
 		stateMachine.SetType(stateMachineJsonObject.Type)
@@ -107,24 +109,16 @@ func (stateMachineParser JSONStateMachineParser) Parse(content string) (statelan
 }
 
 func (stateMachineParser JSONStateMachineParser) setForCompensation(stateValue statelang.State, stateMachine *statelang.StateMachineImpl) {
-	if stateValue.Type() == constant.StateTypeServiceTask {
-		serviceTaskStateImpl, ok := stateValue.(*state.ServiceTaskStateImpl)
-		if ok {
-			if serviceTaskStateImpl.CompensateState() != "" {
-				compState := stateMachine.States()[serviceTaskStateImpl.CompensateState()]
-				if stateMachineParser.isTaskState(compState.Type()) {
-					compStateImpl, ok := compState.(*state.ServiceTaskStateImpl)
-					if ok {
-						compStateImpl.SetForCompensation(true)
-					}
-				}
-			}
+	task := state.GetTaskState(stateValue)
+	if task != nil && task.CompensateState() != "" {
+		if compTask := state.GetTaskState(stateMachine.State(task.CompensateState())); compTask != nil {
+			compTask.SetForCompensation(true)
 		}
 	}
 }
 
 func (stateMachineParser JSONStateMachineParser) isTaskState(stateType string) bool {
-	if stateType == constant.StateTypeServiceTask {
+	if stateType == constant.StateTypeServiceTask || stateType == constant.StateTypeSubStateMachine {
 		return true
 	}
 	return false

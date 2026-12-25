@@ -33,6 +33,8 @@ func (c *DefaultStateMachineConfig) bootstrapProcessWiring() error {
 	smHandler := pcext.NewStateMachineProcessHandler()
 	// Register ServiceTask handler by default
 	smHandler.RegistryStateHandler(constant.StateTypeServiceTask, handlers.NewServiceTaskStateHandler())
+	smHandler.RegistryStateHandler(constant.StateTypeSubStateMachine, handlers.NewSubStateMachineHandler())
+	smHandler.RegistryStateHandler(constant.StateTypeCompensateSubMachine, handlers.NewCompensateSubMachineHandler())
 
 	// Router for state machine
 	smRouter := &pcext.StateMachineProcessRouter{}

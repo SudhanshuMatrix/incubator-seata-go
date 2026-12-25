@@ -1,0 +1,16 @@
+{
+  "Name": "NestedGrandparent",
+  "Version": "1.0.0",
+  "IsPersist": true,
+  "StartState": "InvokeParent",
+  "States": {
+    "InvokeParent": {
+      "Type": "SubStateMachine",
+      "StateMachineName": "NestedParent",
+      "Input": [{"seed": "$CEL{elContext['rootSeed']}"}],
+      "Output": {"finalResult": "$CEL{elContext['verified']}"},
+      "Next": "Success"
+    },
+    "Success": {"Type": "Succeed"}
+  }
+}

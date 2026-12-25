@@ -109,50 +109,16 @@ func (p ProcessCtrlStateMachineEngine) GetStateMachineConfig() engine.StateMachi
 }
 
 func (p ProcessCtrlStateMachineEngine) ReloadStateMachineInstance(ctx context.Context, instId string) (statelang.StateMachineInstance, error) {
-	inst, err := p.StateMachineConfig.StateLogStore().GetStateMachineInstance(instId)
-	if err != nil {
-		return nil, err
-	}
-	if inst != nil {
-		stateMachine := inst.StateMachine()
-		if stateMachine == nil {
-			stateMachine, err = p.StateMachineConfig.StateMachineRepository().GetStateMachineById(inst.MachineID())
-			if err != nil {
-				return nil, err
-			}
-			inst.SetStateMachine(stateMachine)
-		}
-		if stateMachine == nil {
-			return nil, exception.NewEngineExecutionException(seataErrors.ObjectNotExists,
-				"StateMachine[id:"+inst.MachineID()+"] not exist.", nil)
-		}
-
-		stateList := inst.StateList()
-		if len(stateList) == 0 {
-			stateList, err = p.StateMachineConfig.StateLogStore().GetStateInstanceListByMachineInstanceId(instId)
-			if err != nil {
-				return nil, err
-			}
-			if len(stateList) > 0 {
-				for _, tmpStateInstance := range stateList {
-					inst.PutState(tmpStateInstance.ID(), tmpStateInstance)
-				}
-			}
-		}
-
-		if len(inst.EndParams()) == 0 {
-			endParams, err := p.replayContextVariables(ctx, inst)
-			if err != nil {
-				return nil, err
-			}
-			inst.SetEndParams(endParams)
-		}
-	}
-	return inst, nil
+	return p.reloadStateMachineInstance(ctx, instId)
 }
 
 func (p ProcessCtrlStateMachineEngine) startInternal(ctx context.Context, stateMachineName string, tenantId string,
 	businessKey string, startParams map[string]interface{}, async bool, callback engine.CallBack) (statelang.StateMachineInstance, error) {
+	ctx = withExecutionInstances(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	startParams = p.copyMap(startParams)
 	if !tmctx.IsSeataContext(ctx) {
 		ctx = tmctx.InitSeataContext(ctx)
 	}
@@ -199,6 +165,8 @@ func (p ProcessCtrlStateMachineEngine) startInternal(ctx context.Context, stateM
 		stateMachineInstance.SetID(p.StateMachineConfig.SeqGenerator().GenerateId(constant.SeqEntityStateMachineInst, ""))
 	}
 
+	rememberInstance(ctx, stateMachineInstance)
+
 	var eventPublisher process_ctrl.EventPublisher
 	if async {
 		eventPublisher = p.StateMachineConfig.AsyncEventPublisher()
@@ -216,6 +184,10 @@ func (p ProcessCtrlStateMachineEngine) startInternal(ctx context.Context, stateM
 
 func (p ProcessCtrlStateMachineEngine) forwardInternal(ctx context.Context, stateMachineInstId string,
 	replaceParams map[string]interface{}, skip bool, async bool, callback engine.CallBack) (statelang.StateMachineInstance, error) {
+	ctx = withExecutionInstances(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	stateMachineInstance, err := p.reloadStateMachineInstance(ctx, stateMachineInstId)
 	if err != nil {
 		return nil, err
@@ -240,7 +212,7 @@ func (p ProcessCtrlStateMachineEngine) forwardInternal(ctx context.Context, stat
 			fmt.Sprintf("StateMachineInstance[id:%s] has no stateInstance, please start a new StateMachine execution instead", stateMachineInstId), nil)
 	}
 
-	lastForwardState, err := p.findOutLastForwardStateInstance(actList)
+	lastForwardState, err := p.findOutLastForwardStateInstance(ctx, actList)
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +270,7 @@ func (p ProcessCtrlStateMachineEngine) forwardInternal(ctx context.Context, stat
 	if skip || lastForwardState.Status() == statelang.SU {
 		next := ""
 		curState := stateMachineInstance.StateMachine().State(pcext.GetOriginStateName(lastForwardState))
-		if taskState, ok := curState.(*state.AbstractTaskState); ok {
+		if taskState := state.GetTaskState(curState); taskState != nil {
 			next = taskState.Next()
 		}
 		if next == "" {
@@ -326,6 +298,9 @@ func (p ProcessCtrlStateMachineEngine) forwardInternal(ctx context.Context, stat
 		}
 	}
 
+	// This attempt owns the forward execution now; an earlier failure must
+	// not survive a successful recovery or appear in the new result.
+	stateMachineInstance.SetException(nil)
 	curState, err := inst.GetState(context)
 	if err != nil {
 		return nil, err
@@ -348,7 +323,7 @@ func (p ProcessCtrlStateMachineEngine) forwardInternal(ctx context.Context, stat
 	return stateMachineInstance, nil
 }
 
-func (p ProcessCtrlStateMachineEngine) findOutLastForwardStateInstance(stateInstanceList []statelang.StateInstance) (statelang.StateInstance, error) {
+func (p ProcessCtrlStateMachineEngine) findOutLastForwardStateInstance(ctx context.Context, stateInstanceList []statelang.StateInstance) (statelang.StateInstance, error) {
 	var lastForwardStateInstance statelang.StateInstance
 	var err error
 	for i := len(stateInstanceList) - 1; i >= 0; i-- {
@@ -360,14 +335,39 @@ func (p ProcessCtrlStateMachineEngine) findOutLastForwardStateInstance(stateInst
 
 			if stateInstance.Type() == constant.StateTypeSubStateMachine {
 				finalState := stateInstance
+				visited := make(map[string]bool)
 				for finalState.StateIDRetriedFor() != "" {
-					if finalState, err = p.StateMachineConfig.StateLogStore().GetStateInstance(finalState.StateIDRetriedFor(),
-						finalState.MachineInstanceID()); err != nil {
+					id := finalState.StateIDRetriedFor()
+					if id == finalState.ID() {
+						break // update persistence mode reuses the execution ID
+					}
+					if visited[id] {
+						return nil, fmt.Errorf("cyclic nested state retry link: %s", id)
+					}
+					visited[id] = true
+					var original statelang.StateInstance
+					if machine := finalState.StateMachineInstance(); machine != nil {
+						original = machine.State(id)
+					}
+					if original == nil && p.StateMachineConfig.StateLogStore() != nil {
+						original, err = p.StateMachineConfig.StateLogStore().GetStateInstance(id, finalState.MachineInstanceID())
+					}
+					if err != nil {
 						return nil, err
 					}
+					if original == nil {
+						return nil, fmt.Errorf("nested state retry target %s does not exist", id)
+					}
+					finalState = original
 				}
 
-				subInst, _ := p.StateMachineConfig.StateLogStore().GetStateMachineInstanceByParentId(pcext.GenerateParentId(finalState))
+				subInst, err := p.GetStateMachineInstancesByParentID(ctx, pcext.GenerateParentId(finalState))
+				if err != nil {
+					return nil, err
+				}
+				if len(subInst) > 1 {
+					return nil, fmt.Errorf("multiple child instances for nested state %s", finalState.ID())
+				}
 				if len(subInst) > 0 {
 					if subInst[0].CompensationStatus() == statelang.SU {
 						continue
@@ -443,6 +443,10 @@ func (p ProcessCtrlStateMachineEngine) createMachineInstance(stateMachineName st
 
 func (p ProcessCtrlStateMachineEngine) compensateInternal(ctx context.Context, stateMachineInstId string, replaceParams map[string]any,
 	async bool, callback engine.CallBack) (statelang.StateMachineInstance, error) {
+	ctx = withExecutionInstances(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	stateMachineInstance, err := p.reloadStateMachineInstance(ctx, stateMachineInstId)
 	if err != nil {
 		return nil, err
@@ -460,11 +464,16 @@ func (p ProcessCtrlStateMachineEngine) compensateInternal(ctx context.Context, s
 	if stateMachineInstance.CompensationStatus() != "" {
 		denyStatus := make([]statelang.ExecutionStatus, 0)
 		denyStatus = append(denyStatus, statelang.SU)
-		p.checkStatus(ctx, stateMachineInstance, nil, denyStatus, "", stateMachineInstance.CompensationStatus(),
-			"compensate")
+		if _, err := p.checkStatus(ctx, stateMachineInstance, nil, denyStatus, "", stateMachineInstance.CompensationStatus(),
+			"compensate"); err != nil {
+			return nil, err
+		}
 	}
 
 	if replaceParams != nil {
+		if stateMachineInstance.EndParams() == nil {
+			stateMachineInstance.SetEndParams(make(map[string]any))
+		}
 		for key, value := range replaceParams {
 			stateMachineInstance.EndParams()[key] = value
 		}
@@ -511,7 +520,7 @@ func (p ProcessCtrlStateMachineEngine) compensateInternal(ctx context.Context, s
 		}
 	}
 
-	inst := pcext.NewStateInstruction(stateMachineInstance.TenantID(), stateMachineInstance.StateMachine().Name())
+	inst := pcext.NewStateInstruction(stateMachineInstance.StateMachine().Name(), stateMachineInstance.TenantID())
 	inst.SetTemporaryState(tempCompensationTriggerState)
 	context.SetInstruction(inst)
 
@@ -531,6 +540,12 @@ func (p ProcessCtrlStateMachineEngine) compensateInternal(ctx context.Context, s
 }
 
 func (p ProcessCtrlStateMachineEngine) reloadStateMachineInstance(ctx context.Context, instId string) (statelang.StateMachineInstance, error) {
+	if instance := executionInstance(ctx, instId); instance != nil {
+		return instance, nil
+	}
+	if p.StateMachineConfig.StateLogStore() == nil {
+		return nil, fmt.Errorf("state log store is required to reload a state machine")
+	}
 	instance, err := p.StateMachineConfig.StateLogStore().GetStateMachineInstance(instId)
 	if err != nil {
 		return nil, err
@@ -570,6 +585,7 @@ func (p ProcessCtrlStateMachineEngine) reloadStateMachineInstance(ctx context.Co
 			instance.SetEndParams(variables)
 		}
 	}
+	rememberInstance(ctx, instance)
 	return instance, nil
 }
 
@@ -587,17 +603,19 @@ func (p ProcessCtrlStateMachineEngine) replayContextVariables(ctx context.Contex
 	}
 
 	for _, stateInstance := range stateInstanceList {
+		if stateInstance.IsForCompensation() || stateInstance.StateIDCompensatedFor() != "" || stateInstance.Status() != statelang.SU || stateInstance.IsIgnoreStatus() {
+			continue
+		}
 		serviceOutputParams := stateInstance.OutputParams()
 		if serviceOutputParams != nil {
-			serviceTaskStateImpl, ok := stateMachineInstance.StateMachine().State(pcext.GetOriginStateName(stateInstance)).(*state.ServiceTaskStateImpl)
-			if !ok {
+			taskState := state.GetTaskState(stateMachineInstance.StateMachine().State(pcext.GetOriginStateName(stateInstance)))
+			if taskState == nil {
 				return nil, exception.NewEngineExecutionException(seataErrors.ObjectNotExists,
 					"Cannot find State by state name ["+stateInstance.Name()+"], may be this is a bug", nil)
 			}
 
-			if serviceTaskStateImpl.Output() != nil && len(serviceTaskStateImpl.Output()) != 0 {
-				outputVariablesToContext, err := pcext.CreateOutputParams(p.StateMachineConfig,
-					p.StateMachineConfig.ExpressionResolver(), serviceTaskStateImpl.AbstractTaskState, serviceOutputParams)
+			if taskState.Output() != nil && len(taskState.Output()) != 0 {
+				outputVariablesToContext, err := pcext.EvaluateTaskOutput(p.StateMachineConfig, taskState, serviceOutputParams)
 				if err != nil {
 					return nil, exception.NewEngineExecutionException(seataErrors.ObjectNotExists,
 						"Context variable replay failed", err)
@@ -608,7 +626,7 @@ func (p ProcessCtrlStateMachineEngine) replayContextVariables(ctx context.Contex
 					}
 				}
 				if len(stateInstance.BusinessKey()) > 0 {
-					contextVariables[serviceTaskStateImpl.Name()+constant.VarNameBusinesskey] = stateInstance.BusinessKey()
+					contextVariables[taskState.Name()+constant.VarNameBusinesskey] = stateInstance.BusinessKey()
 				}
 			}
 		}
@@ -726,9 +744,7 @@ func (p ProcessCtrlStateMachineEngine) putBusinesskeyToContextariables(instance 
 
 func (p ProcessCtrlStateMachineEngine) nullSafeCopy(srcMap map[string]any, destMap map[string]any) {
 	for key, value := range srcMap {
-		if value == nil {
-			destMap[key] = value
-		}
+		destMap[key] = value
 	}
 }
 

@@ -308,6 +308,9 @@ func (s *StateInstanceImpl) StateMachineInstance() StateMachineInstance {
 
 func (s *StateInstanceImpl) SetStateMachineInstance(stateMachineInstance StateMachineInstance) {
 	s.stateMachineInstance = stateMachineInstance
+	if stateMachineInstance != nil {
+		s.machineInstanceId = stateMachineInstance.ID()
+	}
 }
 
 func (s *StateInstanceImpl) IsIgnoreStatus() bool {

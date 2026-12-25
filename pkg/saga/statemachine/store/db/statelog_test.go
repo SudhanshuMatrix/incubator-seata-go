@@ -159,6 +159,7 @@ type fakeResourceManager struct {
 	branchReportCalls   int
 	branchRegisterErr   error
 	branchReportErr     error
+	lastBranchReport    rmpkg.BranchReportParam
 	nextBranchID        int64
 	mu                  sync.Mutex
 }
@@ -177,6 +178,7 @@ func (f *fakeResourceManager) BranchReport(ctx context.Context, param rmpkg.Bran
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.branchReportCalls++
+	f.lastBranchReport = param
 	return f.branchReportErr
 }
 

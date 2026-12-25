@@ -222,10 +222,29 @@ func (s *StateMachineInstanceImpl) State(stateId string) StateInstance {
 }
 
 func (s *StateMachineInstanceImpl) PutState(stateId string, stateInstance StateInstance) {
+	if stateInstance == nil {
+		return
+	}
 	s.stateMutex.Lock()
 	defer s.stateMutex.Unlock()
 
 	stateInstance.SetStateMachineInstance(s)
+	// Re-key an execution when persistence replaces its temporary ID. Keeping
+	// one list entry prevents duplicate compensation of the same forward work.
+	if id := stateInstance.ID(); id != "" {
+		for key, existing := range s.stateMap {
+			if key != stateId && existing.ID() == id {
+				delete(s.stateMap, key)
+			}
+		}
+		for i, existing := range s.stateList {
+			if existing.ID() == id {
+				s.stateList[i] = stateInstance
+				s.stateMap[stateId] = stateInstance
+				return
+			}
+		}
+	}
 	s.stateMap[stateId] = stateInstance
 	s.stateList = append(s.stateList, stateInstance)
 }

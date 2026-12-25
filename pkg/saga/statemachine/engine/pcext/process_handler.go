@@ -24,7 +24,6 @@ import (
 
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/constant"
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/engine"
-	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/engine/expr"
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/process_ctrl"
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/statelang"
 	stateimpl "seata.apache.org/seata-go/v2/pkg/saga/statemachine/statelang/state"
@@ -82,6 +81,9 @@ func (s *StateMachineProcessHandler) Process(ctx context.Context, processContext
 
 	stateType := state.Type()
 	stateHandler := s.GetStateHandler(stateType)
+	if stateHandler == nil && (stateType == constant.StateTypeSubStateMachine || stateType == constant.StateTypeCompensateSubMachine) {
+		return errors.New("nested state handler is not registered")
+	}
 
 	interceptAbleStateHandler, ok := stateHandler.(InterceptAbleStateHandler)
 
@@ -108,16 +110,24 @@ func (s *StateMachineProcessHandler) Process(ctx context.Context, processContext
 	stInst := statelang.NewStateInstanceImpl()
 	stInst.SetName(state.Name())
 	stInst.SetType(state.Type())
+	stInst.SetStateMachineInstance(smInst)
+	stInst.SetMachineInstanceID(smInst.ID())
+	processContext.RemoveVariable(constant.VarNameOutputParams)
 	// If service task, enrich service attributes
-	if svc, ok := state.(*stateimpl.ServiceTaskStateImpl); ok {
+	if svc, ok := state.(stateimpl.ServiceTaskState); ok {
 		stInst.SetServiceName(svc.ServiceName())
 		stInst.SetServiceMethod(svc.ServiceMethod())
 		stInst.SetServiceType(svc.ServiceType())
 		stInst.SetForUpdate(svc.ForUpdate())
+	}
+	if task := stateimpl.GetTaskState(state); task != nil {
 
 		// ensure mutex lock for parameter evaluation exists
 		if !processContext.HasVariable(constant.VarNameProcessContextMutexLock) {
 			processContext.SetVariable(constant.VarNameProcessContextMutexLock, &sync.Mutex{})
+		}
+		if sid, ok := processContext.RemoveVariable(state.Name() + constant.VarNameRetriedStateInstId).(string); ok {
+			stInst.SetStateIDRetriedFor(sid)
 		}
 		// if this is a compensation execution, mark the link to original state
 		if v := processContext.GetVariable("_compensate_for_state_id_"); v != nil {
@@ -133,10 +143,15 @@ func (s *StateMachineProcessHandler) Process(ctx context.Context, processContext
 
 		// evaluate input params from CEL expressions if any
 		if cfg, ok := processContext.GetVariable(constant.VarNameStateMachineConfig).(engine.StateMachineConfig); ok {
-			var exprResolver expr.ExpressionResolver = cfg.ExpressionResolver()
-			// use all variables in process context for expression scope
+			if generator := cfg.SeqGenerator(); generator != nil {
+				stInst.SetID(generator.GenerateId(constant.SeqEntityStateInst, ""))
+			}
+			// Start parameters and prior task outputs form the expression scope.
 			variables := processContext.GetVariables()
-			inputParams := CreateInputParams(processContext, exprResolver, stInst, svc.AbstractTaskState, variables)
+			for key, value := range smInst.Context() {
+				variables[key] = value
+			}
+			inputParams := CreateInputParams(processContext, cfg.ExpressionResolver(), stInst, task, variables)
 			processContext.SetVariable(constant.VarNameInputParams, inputParams)
 		}
 	}
@@ -145,7 +160,10 @@ func (s *StateMachineProcessHandler) Process(ctx context.Context, processContext
 	if tmpId == "" {
 		tmpId = "state"
 	}
-	smInst.PutState(tmpId, stInst)
+	// Nested handlers own registration and rekeying around persistence.
+	if stateType != constant.StateTypeSubStateMachine && stateType != constant.StateTypeCompensateSubMachine {
+		smInst.PutState(tmpId, stInst)
+	}
 	processContext.SetVariable(constant.VarNameStateInst, stInst)
 
 	// Execute handler when present; end states don't require a handler

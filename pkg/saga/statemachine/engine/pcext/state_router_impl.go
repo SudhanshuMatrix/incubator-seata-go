@@ -19,6 +19,7 @@ package pcext
 
 import (
 	"context"
+	"fmt"
 
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/constant"
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/engine"
@@ -26,6 +27,7 @@ import (
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/process_ctrl"
 	"seata.apache.org/seata-go/v2/pkg/saga/statemachine/statelang"
 	sagaState "seata.apache.org/seata-go/v2/pkg/saga/statemachine/statelang/state"
+	"seata.apache.org/seata-go/v2/pkg/util/collection"
 	seataErrors "seata.apache.org/seata-go/v2/pkg/util/errors"
 	"seata.apache.org/seata-go/v2/pkg/util/log"
 )
@@ -44,312 +46,303 @@ func (e EndStateRouter) Route(ctx context.Context, processContext process_ctrl.P
 type TaskStateRouter struct {
 }
 
-func (t TaskStateRouter) Route(ctx context.Context, processContext process_ctrl.ProcessContext, state statelang.State) (process_ctrl.Instruction, error) {
-	var stateInstruction *StateInstruction
-	switch v := processContext.GetInstruction().(type) {
-	case *StateInstruction:
-		stateInstruction = v
-	case StateInstruction:
-		tmp := v
-		stateInstruction = &tmp
-	default:
-		return nil, exception.NewEngineExecutionException(seataErrors.ObjectNotExists, "instruction is not a state instruction", nil)
+func (t TaskStateRouter) Route(ctx context.Context, pc process_ctrl.ProcessContext, state statelang.State) (process_ctrl.Instruction, error) {
+	instruction, err := currentStateInstruction(pc)
+	if err != nil {
+		return nil, err
 	}
-	if stateInstruction.End() {
-		log.Infof("StateInstruction is ended, Stop the StateMachine executing. StateMachine[%s] Current State[%s]",
-			stateInstruction.StateMachineName(), stateInstruction.StateName())
+	if state == nil {
+		return nil, fmt.Errorf("current state is required for routing")
 	}
-
-	// check if in loop async condition
-	isLoop, ok := processContext.GetVariable(constant.VarNameIsLoopState).(bool)
-	if ok && isLoop {
-		log.Infof("StateMachine[%s] Current State[%s] is in loop async condition, skip route processing.",
-			stateInstruction.StateMachineName(), stateInstruction.StateName())
+	if instruction.End() {
 		return nil, nil
 	}
-
-	// If current state is CompensationTrigger or compensation has been flagged, start compensation routing
-	if state != nil && state.Type() == constant.StateTypeCompensationTrigger {
-		// flag into context for downstream calls (best-effort)
-		if hpc, ok := processContext.(process_ctrl.HierarchicalProcessContext); ok {
-			hpc.SetVariableLocally(constant.VarNameCurrentCompensateTriggerState, state)
-			hpc.SetVariableLocally(constant.VarNameFirstCompensationStateStarted, false)
-		} else {
-			processContext.SetVariable(constant.VarNameCurrentCompensateTriggerState, state)
-			processContext.SetVariable(constant.VarNameFirstCompensationStateStarted, false)
-		}
-
-		// build compensation stack from executed forward states (latest first)
-		smInst := processContext.GetVariable(constant.VarNameStateMachineInst).(statelang.StateMachineInstance)
-		holder := GetCurrentCompensationHolder(ctx, processContext, true)
-		stack := holder.StateStackNeedCompensation()
-		sm := processContext.GetVariable(constant.VarNameStateMachine).(statelang.StateMachine)
-		states := smInst.StateList()
-		for i := len(states) - 1; i >= 0; i-- {
-			si := states[i]
-			// exclude compensation states
-			if si.StateIDCompensatedFor() != "" {
-				continue
-			}
-			// only successful forward states are subject to compensation
-			if si.Status() != statelang.SU {
-				continue
-			}
-			originName := GetOriginStateName(si)
-			def := sm.State(originName)
-			// ensure the definition has a compensate state
-			var task *sagaState.AbstractTaskState
-			switch s := def.(type) {
-			case *sagaState.ServiceTaskStateImpl:
-				task = s.AbstractTaskState
-			case *sagaState.ScriptTaskStateImpl:
-				task = s.AbstractTaskState
-			case *sagaState.SubStateMachineImpl:
-				if s.ServiceTaskStateImpl != nil {
-					task = s.ServiceTaskStateImpl.AbstractTaskState
-				}
-			}
-			if task == nil || task.CompensateState() == "" {
-				continue
-			}
-			stack.Push(si)
-		}
-		// fallback: if nothing pushed, try last successful forward state
-		if stack.Empty() {
-			for i := len(states) - 1; i >= 0; i-- {
-				si := states[i]
-				if si.StateIDCompensatedFor() != "" {
-					continue
-				}
-				if si.Status() != statelang.SU {
-					continue
-				}
-				stack.Push(si)
-				break
-			}
-		}
-
-		// mark machine compensation running
-		smInst.SetCompensationStatus(statelang.RU)
-
-		return t.compensateRoute(ctx, processContext, state)
+	if isLoop, _ := pc.GetVariable(constant.VarNameIsLoopState).(bool); isLoop {
+		log.Infof("StateMachine[%s] Current State[%s] is in loop async condition, skip route processing.",
+			instruction.StateMachineName(), instruction.StateName())
+		return nil, nil
 	}
-	if compensationTriggerState, ok := processContext.GetVariable(constant.VarNameCurrentCompensateTriggerState).(statelang.State); ok {
-		return t.compensateRoute(ctx, processContext, compensationTriggerState)
+	if err := mapTaskOutput(pc, state); err != nil {
+		// The business operation has succeeded, so retain its SU status for
+		// compensation. Mapping failure follows the task's error route instead
+		// of leaving a running machine with partially published context.
+		pc.SetVariable(constant.VarNameCurrentException, err)
+		HandleException(pc, sagaState.GetTaskState(state), err)
 	}
 
-	// There is an exception route, indicating that an exception is thrown, and the exception route is prioritized.
+	if state.Type() == constant.StateTypeCompensationTrigger {
+		machine, ok := pc.GetVariable(constant.VarNameStateMachineInst).(statelang.StateMachineInstance)
+		if !ok || machine == nil {
+			return nil, fmt.Errorf("state machine instance is required for compensation")
+		}
+		if ex, _ := pc.GetVariable(constant.VarNameCurrentException).(error); ex != nil {
+			machine.SetException(ex)
+		}
+		pc.RemoveVariable(constant.VarNameCurrentException)
+		pc.RemoveVariable(constant.VarNameNoCompensation)
+		pc.SetVariable(constant.VarNameCurrentCompensateTriggerState, state)
+		pc.SetVariable(constant.VarNameFirstCompensationStateStarted, false)
+		holder := GetCurrentCompensationHolder(ctx, pc, true)
+		// Build once on entering the trigger. Prebuilding on the preceding
+		// exception route used to duplicate the same successful executions.
+		holder.SetStateStackNeedCompensation(compensationStack(machine))
+		machine.SetCompensationStatus(statelang.RU)
+		return t.compensateRoute(ctx, pc, state)
+	}
+	if trigger, ok := pc.GetVariable(constant.VarNameCurrentCompensateTriggerState).(statelang.State); ok && trigger != nil {
+		return t.compensateRoute(ctx, pc, trigger)
+	}
+
 	var next string
-	if v, ok := processContext.GetVariable(constant.VarNameCurrentExceptionRoute).(string); ok {
-		next = v
-	}
-
-	if next != "" {
-		processContext.RemoveVariable(constant.VarNameCurrentExceptionRoute)
+	if route, _ := pc.GetVariable(constant.VarNameCurrentExceptionRoute).(string); route != "" {
+		next = route
+		pc.RemoveVariable(constant.VarNameCurrentExceptionRoute)
 	} else {
+		if currentError, _ := pc.GetVariable(constant.VarNameCurrentException).(error); currentError != nil {
+			return nil, EndStateMachine(ctx, pc)
+		}
 		next = state.Next()
 	}
-
-	// If next is empty, the state selected by the Choice state was taken.
-	if next == "" && processContext.HasVariable(constant.VarNameCurrentChoice) {
-		if v, ok := processContext.GetVariable(constant.VarNameCurrentChoice).(string); ok {
-			next = v
+	if next == "" {
+		if choice, _ := pc.GetVariable(constant.VarNameCurrentChoice).(string); choice != "" {
+			next = choice
+			pc.RemoveVariable(constant.VarNameCurrentChoice)
 		}
-		processContext.RemoveVariable(constant.VarNameCurrentChoice)
 	}
-
 	if next == "" {
 		return nil, nil
 	}
-
-	// If we are routing due to exception to CompensationTrigger, pre-build compensation stack
-	if next == "CompensationTrigger" || (processContext.GetVariable(constant.VarNameCurrentException) != nil) {
-		smInst := processContext.GetVariable(constant.VarNameStateMachineInst).(statelang.StateMachineInstance)
-		holder := GetCurrentCompensationHolder(ctx, processContext, true)
-		stack := holder.StateStackNeedCompensation()
-		sm := processContext.GetVariable(constant.VarNameStateMachine).(statelang.StateMachine)
-		// prefer DB list if available
-		var states []statelang.StateInstance
-		if cfg, ok := processContext.GetVariable(constant.VarNameStateMachineConfig).(engine.StateMachineConfig); ok && cfg.StateLogRepository() != nil {
-			if list, err := cfg.StateLogRepository().GetStateInstanceListByMachineInstanceId(smInst.ID()); err == nil && len(list) > 0 {
-				states = list
-			}
-		}
-		if len(states) == 0 {
-			states = smInst.StateList()
-		}
-		for i := len(states) - 1; i >= 0; i-- {
-			si := states[i]
-			if si.StateIDCompensatedFor() != "" {
-				continue
-			}
-			if si.Status() != statelang.SU {
-				continue
-			}
-			originName := GetOriginStateName(si)
-			def := sm.State(originName)
-			var task *sagaState.AbstractTaskState
-			switch s := def.(type) {
-			case *sagaState.ServiceTaskStateImpl:
-				task = s.AbstractTaskState
-			case *sagaState.ScriptTaskStateImpl:
-				task = s.AbstractTaskState
-			case *sagaState.SubStateMachineImpl:
-				if s.ServiceTaskStateImpl != nil {
-					task = s.ServiceTaskStateImpl.AbstractTaskState
-				}
-			}
-			if task == nil || task.CompensateState() == "" {
-				continue
-			}
-			stack.Push(si)
-		}
+	machine := state.StateMachine()
+	if machine == nil {
+		return nil, fmt.Errorf("state machine definition is required for routing")
 	}
-
-	stateMachine := state.StateMachine()
-	nextState := stateMachine.State(next)
+	nextState := machine.State(next)
 	if nextState == nil {
 		return nil, exception.NewEngineExecutionException(seataErrors.ObjectNotExists,
 			"Next state["+next+"] is not exits", nil)
 	}
-
-	stateInstruction.SetStateName(next)
-
-	if nil != GetLoopConfig(ctx, processContext, nextState) {
-		stateInstruction.SetTemporaryState(sagaState.NewLoopStartStateImpl())
+	instruction.SetStateName(next)
+	pc.SetInstruction(instruction)
+	if GetLoopConfig(ctx, pc, nextState) != nil {
+		instruction.SetTemporaryState(sagaState.NewLoopStartStateImpl())
 	}
-
-	return stateInstruction, nil
+	return instruction, nil
 }
 
-func (t *TaskStateRouter) compensateRoute(ctx context.Context, processContext process_ctrl.ProcessContext,
-	compensationTriggerState statelang.State) (process_ctrl.Instruction, error) {
-	//If there is already a compensation state that has been executed,
-	// it is judged whether it is wrong or unsuccessful,
-	// and the compensation process is interrupted.
-	isFirstCompensationStateStart := processContext.GetVariable(constant.VarNameFirstCompensationStateStarted).(bool)
-	if isFirstCompensationStateStart {
-		exception := processContext.GetVariable(constant.VarNameCurrentException).(error)
-		if exception != nil {
-			return nil, EndStateMachine(ctx, processContext)
+func currentStateInstruction(pc process_ctrl.ProcessContext) (*StateInstruction, error) {
+	switch v := pc.GetInstruction().(type) {
+	case *StateInstruction:
+		if v != nil {
+			return v, nil
 		}
-
-		stateInstance := processContext.GetVariable(constant.VarNameStateInst).(statelang.StateInstance)
-		if stateInstance != nil && statelang.SU != stateInstance.Status() {
-			return nil, EndStateMachine(ctx, processContext)
-		}
-	}
-
-	stateStackToBeCompensated := GetCurrentCompensationHolder(ctx, processContext, true).StateStackNeedCompensation()
-	if stateStackToBeCompensated != nil {
-		popped := stateStackToBeCompensated.Pop()
-		if popped == nil {
-			// no states to compensate, finish or go next
-			processContext.RemoveVariable(constant.VarNameCurrentCompensateTriggerState)
-			// mark this as a no-compensation path; final status decided by Fail end
-			processContext.SetVariable(constant.VarNameNoCompensation, true)
-			compensationTriggerStateNext := compensationTriggerState.Next()
-			if compensationTriggerStateNext == "" {
-				return nil, EndStateMachine(ctx, processContext)
-			}
-			// set next on instruction (pointer-safe)
-			var instPtr *StateInstruction
-			switch v := processContext.GetInstruction().(type) {
-			case *StateInstruction:
-				instPtr = v
-			case StateInstruction:
-				tmp := v
-				instPtr = &tmp
-			default:
-				return nil, EndStateMachine(ctx, processContext)
-			}
-			instPtr.SetStateName(compensationTriggerStateNext)
-			processContext.SetInstruction(instPtr)
-			return instPtr, nil
-		}
-		stateToBeCompensated := popped.(statelang.StateInstance)
-
-		stateMachine := processContext.GetVariable(constant.VarNameStateMachine).(statelang.StateMachine)
-		state := stateMachine.State(GetOriginStateName(stateToBeCompensated))
-		// resolve underlying abstract task for various state impls
-		var taskState *sagaState.AbstractTaskState
-		switch s := state.(type) {
-		case *sagaState.ServiceTaskStateImpl:
-			taskState = s.AbstractTaskState
-		case *sagaState.ScriptTaskStateImpl:
-			taskState = s.AbstractTaskState
-		case *sagaState.SubStateMachineImpl:
-			if s.ServiceTaskStateImpl != nil {
-				taskState = s.ServiceTaskStateImpl.AbstractTaskState
-			}
-		}
-		if taskState != nil {
-			// pointer-safe fetch of instruction
-			var instruction *StateInstruction
-			switch v := processContext.GetInstruction().(type) {
-			case *StateInstruction:
-				instruction = v
-			case StateInstruction:
-				tmp := v
-				instruction = &tmp
-			default:
-				return nil, EndStateMachine(ctx, processContext)
-			}
-
-			var compensateState statelang.State
-			compensateStateName := taskState.CompensateState()
-			if len(compensateStateName) != 0 {
-				compensateState = stateMachine.State(compensateStateName)
-			}
-
-			if subStateMachine, ok := state.(sagaState.SubStateMachine); compensateState == nil && ok {
-				compensateState = subStateMachine.CompensateStateImpl()
-				instruction.SetTemporaryState(compensateState)
-			}
-
-			if compensateState == nil {
-				return nil, EndStateMachine(ctx, processContext)
-			}
-
-			instruction.SetStateName(compensateState.Name())
-
-			GetCurrentCompensationHolder(ctx, processContext, true).AddToBeCompensatedState(compensateState.Name(),
-				stateToBeCompensated)
-
-			hierarchicalProcessContext := processContext.(process_ctrl.HierarchicalProcessContext)
-			hierarchicalProcessContext.SetVariableLocally(constant.VarNameFirstCompensationStateStarted, true)
-
-			// expose the forward state id to be compensated so handler can mark the compensation instance
-			processContext.SetVariable("_compensate_for_state_id_", stateToBeCompensated.ID())
-
-			if _, ok := compensateState.(sagaState.CompensateSubStateMachineState); ok {
-				hierarchicalProcessContext = processContext.(process_ctrl.HierarchicalProcessContext)
-				hierarchicalProcessContext.SetVariableLocally(
-					compensateState.Name()+constant.VarNameSubMachineParentId,
-					GenerateParentId(stateToBeCompensated))
-			}
-
-			processContext.SetInstruction(instruction)
-			return instruction, nil
-		}
-	}
-
-	processContext.RemoveVariable(constant.VarNameCurrentCompensateTriggerState)
-
-	compensationTriggerStateNext := compensationTriggerState.Next()
-	if compensationTriggerStateNext == "" {
-		return nil, EndStateMachine(ctx, processContext)
-	}
-
-	instruction := processContext.GetInstruction()
-	if si, ok := instruction.(*StateInstruction); ok {
-		si.SetStateName(compensationTriggerStateNext)
-		return si, nil
-	}
-	if siv, ok := instruction.(StateInstruction); ok {
-		tmp := siv
-		tmp.SetStateName(compensationTriggerStateNext)
-		return &tmp, nil
+	case StateInstruction:
+		return &v, nil
 	}
 	return nil, exception.NewEngineExecutionException(seataErrors.ObjectNotExists, "instruction is not a state instruction", nil)
+}
+
+// mapTaskOutput uses this execution's output, rather than a context variable
+// that may still contain the preceding task's result.
+func mapTaskOutput(pc process_ctrl.ProcessContext, definition statelang.State) (err error) {
+	task := sagaState.GetTaskState(definition)
+	if task == nil || len(task.Output()) == 0 {
+		return nil
+	}
+	instance, _ := pc.GetVariable(constant.VarNameStateInst).(statelang.StateInstance)
+	if instance == nil || instance.Status() != statelang.SU {
+		return nil
+	}
+	cfg, ok := pc.GetVariable(constant.VarNameStateMachineConfig).(engine.StateMachineConfig)
+	if !ok || cfg == nil {
+		return fmt.Errorf("state machine config is required for output mapping")
+	}
+	machine, ok := pc.GetVariable(constant.VarNameStateMachineInst).(statelang.StateMachineInstance)
+	if !ok || machine == nil {
+		return fmt.Errorf("state machine instance is required for output mapping")
+	}
+	values, err := EvaluateTaskOutput(cfg, task, instance.OutputParams())
+	if err != nil {
+		return err
+	}
+	contextVariables, _ := pc.GetVariable(constant.VarNameStateMachineContext).(map[string]interface{})
+	if contextVariables == nil {
+		contextVariables = make(map[string]interface{})
+		pc.SetVariable(constant.VarNameStateMachineContext, contextVariables)
+	}
+	if machine.Context() == nil {
+		machine.SetContext(make(map[string]interface{}))
+	}
+	for name, value := range values {
+		machine.PutContext(name, value)
+		contextVariables[name] = value
+		pc.SetVariable(name, value)
+	}
+	return nil
+}
+
+// compensationStack selects the latest execution in each retry chain, excluding
+// duplicate records and executions that have already been compensated. Pushing
+// in execution order compensates the most recently completed task first.
+func compensationStack(machine statelang.StateMachineInstance) *collection.Stack {
+	stack := collection.NewStack()
+	states := machine.StateList()
+	byID := make(map[string]statelang.StateInstance)
+	superseded := make(map[string]bool)
+	compensated := make(map[string]bool)
+	for _, instance := range states {
+		if instance == nil {
+			continue
+		}
+		if instance.ID() != "" {
+			byID[instance.ID()] = instance
+		}
+		if instance.StateIDRetriedFor() != "" && instance.StateIDRetriedFor() != instance.ID() && !instance.IsForCompensation() {
+			superseded[instance.StateIDRetriedFor()] = true
+		}
+		if instance.Status() == statelang.SU && instance.IsForCompensation() {
+			compensated[instance.StateIDCompensatedFor()] = true
+		}
+	}
+	seen := make(map[string]bool)
+	var selected []statelang.StateInstance
+	for i := len(states) - 1; i >= 0; i-- {
+		instance := states[i]
+		if instance == nil || instance.IsForCompensation() || instance.Status() != statelang.SU ||
+			instance.CompensationStatus() == statelang.SU || superseded[instance.ID()] {
+			continue
+		}
+		key := instance.ID()
+		if key == "" {
+			key = instance.Name()
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		alreadyCompensated := false
+		visited := make(map[string]bool)
+		for ancestor := instance; ancestor != nil && !visited[ancestor.ID()]; ancestor = byID[ancestor.StateIDRetriedFor()] {
+			visited[ancestor.ID()] = true
+			if compensated[ancestor.ID()] {
+				alreadyCompensated = true
+				break
+			}
+			if ancestor.StateIDRetriedFor() == "" {
+				break
+			}
+		}
+		if alreadyCompensated || machine.StateMachine() == nil {
+			continue
+		}
+		task := sagaState.GetTaskState(machine.StateMachine().State(GetOriginStateName(instance)))
+		if task != nil && task.CompensateState() != "" {
+			selected = append(selected, instance)
+		}
+	}
+	for i := len(selected) - 1; i >= 0; i-- {
+		stack.Push(selected[i])
+	}
+	return stack
+}
+
+func (t *TaskStateRouter) compensateRoute(ctx context.Context, pc process_ctrl.ProcessContext,
+	trigger statelang.State) (process_ctrl.Instruction, error) {
+	started, _ := pc.GetVariable(constant.VarNameFirstCompensationStateStarted).(bool)
+	if started {
+		ex, _ := pc.GetVariable(constant.VarNameCurrentException).(error)
+		instance, _ := pc.GetVariable(constant.VarNameStateInst).(statelang.StateInstance)
+		if ex != nil || (instance != nil && instance.Status() != statelang.SU) {
+			return nil, EndStateMachine(ctx, pc)
+		}
+	}
+	instruction, err := currentStateInstruction(pc)
+	if err != nil {
+		return nil, err
+	}
+	holder := GetCurrentCompensationHolder(ctx, pc, true)
+	stack := holder.StateStackNeedCompensation()
+	if stack != nil && !stack.Empty() {
+		forward, ok := stack.Pop().(statelang.StateInstance)
+		if !ok || forward == nil {
+			return nil, fmt.Errorf("invalid compensation stack entry")
+		}
+		machine, _ := pc.GetVariable(constant.VarNameStateMachine).(statelang.StateMachine)
+		if machine == nil {
+			return nil, fmt.Errorf("state machine is required for compensation")
+		}
+		definition := machine.State(GetOriginStateName(forward))
+		task := sagaState.GetTaskState(definition)
+		if task == nil {
+			return nil, fmt.Errorf("task [%s] is required for compensation", forward.Name())
+		}
+		compensateState := machine.State(task.CompensateState())
+		if child, ok := definition.(*sagaState.SubStateMachineImpl); compensateState == nil && ok {
+			compensateState = child.CompensateStateImpl()
+			instruction.SetTemporaryState(compensateState)
+		}
+		if compensateState == nil {
+			return nil, fmt.Errorf("compensation state [%s] does not exist", task.CompensateState())
+		}
+		instruction.SetStateName(compensateState.Name())
+		holder.AddToBeCompensatedState(compensateState.Name(), forward)
+		pc.SetVariable(constant.VarNameFirstCompensationStateStarted, true)
+		pc.SetVariable("_compensate_for_state_id_", forward.ID())
+		if compensateState.Type() == constant.StateTypeCompensateSubMachine {
+			original, err := originalForwardState(pc, forward)
+			if err != nil {
+				return nil, err
+			}
+			pc.SetVariable(compensateState.Name()+constant.VarNameSubMachineParentId, GenerateParentId(original))
+		}
+		pc.SetInstruction(instruction)
+		return instruction, nil
+	}
+
+	pc.RemoveVariable(constant.VarNameCurrentCompensateTriggerState)
+	if !started {
+		pc.SetVariable(constant.VarNameNoCompensation, true)
+	}
+	if trigger.Next() == "" {
+		return nil, EndStateMachine(ctx, pc)
+	}
+	instruction.SetStateName(trigger.Next())
+	instruction.SetTemporaryState(nil)
+	pc.SetInstruction(instruction)
+	return instruction, nil
+}
+
+// A successful retry reuses its original child. Its compensation must use the
+// original parent ID as well, including after the parent has been reloaded.
+func originalForwardState(pc process_ctrl.ProcessContext, instance statelang.StateInstance) (statelang.StateInstance, error) {
+	machine, _ := pc.GetVariable(constant.VarNameStateMachineInst).(statelang.StateMachineInstance)
+	cfg, _ := pc.GetVariable(constant.VarNameStateMachineConfig).(engine.StateMachineConfig)
+	seen := make(map[string]bool)
+	for instance.StateIDRetriedFor() != "" {
+		// Update persistence mode retains the canonical execution ID. Its
+		// self-link denotes a retry rather than a cyclic historical chain.
+		if instance.StateIDRetriedFor() == instance.ID() {
+			break
+		}
+		if seen[instance.ID()] {
+			return nil, fmt.Errorf("cyclic retry chain for state [%s]", instance.ID())
+		}
+		seen[instance.ID()] = true
+		previousID := instance.StateIDRetriedFor()
+		var previous statelang.StateInstance
+		if machine != nil {
+			previous = machine.State(previousID)
+		}
+		if previous == nil && cfg != nil && cfg.StateLogStore() != nil {
+			var err error
+			previous, err = cfg.StateLogStore().GetStateInstance(previousID, instance.MachineInstanceID())
+			if err != nil {
+				return nil, err
+			}
+		}
+		if previous == nil {
+			return nil, fmt.Errorf("retried state [%s] does not exist", previousID)
+		}
+		instance = previous
+	}
+	return instance, nil
 }

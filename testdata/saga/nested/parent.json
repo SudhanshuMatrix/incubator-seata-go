@@ -1,0 +1,25 @@
+{
+  "Name": "NestedParent",
+  "Version": "1.0.0",
+  "IsPersist": true,
+  "StartState": "InvokeChild",
+  "States": {
+    "InvokeChild": {
+      "Type": "SubStateMachine",
+      "StateMachineName": "NestedChild",
+      "Input": [{"value": "$CEL{elContext['seed']}"}],
+      "Output": {"result": "$CEL{elContext['childResult']}"},
+      "Next": "Verify"
+    },
+    "Verify": {
+      "Type": "ServiceTask",
+      "ServiceType": "local",
+      "ServiceName": "nestedService",
+      "ServiceMethod": "Verify",
+      "Input": ["$CEL{elContext['result']}"],
+      "Output": {"verified": "$CEL{elContext}"},
+      "Next": "Success"
+    },
+    "Success": {"Type": "Succeed"}
+  }
+}

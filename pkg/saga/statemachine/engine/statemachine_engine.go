@@ -58,3 +58,9 @@ type CallBack interface {
 	OnFinished(ctx context.Context, context process_ctrl.ProcessContext, stateMachineInstance statelang.StateMachineInstance)
 	OnError(ctx context.Context, context process_ctrl.ProcessContext, stateMachineInstance statelang.StateMachineInstance, err error)
 }
+
+// NestedStateMachineEngine resolves children belonging to one parent state
+// execution, including children that have not been persisted.
+type NestedStateMachineEngine interface {
+	GetStateMachineInstancesByParentID(ctx context.Context, parentID string) ([]statelang.StateMachineInstance, error)
+}

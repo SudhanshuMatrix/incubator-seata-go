@@ -1,0 +1,43 @@
+{
+  "Name": "NestedChild",
+  "Version": "1.0.0",
+  "IsPersist": true,
+  "StartState": "FirstTask",
+  "States": {
+    "FirstTask": {
+      "Type": "ServiceTask",
+      "ServiceType": "local",
+      "ServiceName": "nestedService",
+      "ServiceMethod": "First",
+      "Input": [{"value": "$CEL{elContext['value']}"}],
+      "Output": {"firstResult": "$CEL{elContext}"},
+      "CompensateState": "UndoFirst",
+      "Next": "SecondTask"
+    },
+    "SecondTask": {
+      "Type": "ServiceTask",
+      "ServiceType": "local",
+      "ServiceName": "nestedService",
+      "ServiceMethod": "Second",
+      "Input": ["$CEL{elContext['firstResult']}"],
+      "Output": {"childResult": "$CEL{elContext}"},
+      "CompensateState": "UndoSecond",
+      "Next": "Success"
+    },
+    "UndoFirst": {
+      "Type": "ServiceTask",
+      "ServiceType": "local",
+      "ServiceName": "nestedService",
+      "ServiceMethod": "UndoFirst",
+      "IsForCompensation": true
+    },
+    "UndoSecond": {
+      "Type": "ServiceTask",
+      "ServiceType": "local",
+      "ServiceName": "nestedService",
+      "ServiceMethod": "UndoSecond",
+      "IsForCompensation": true
+    },
+    "Success": {"Type": "Succeed"}
+  }
+}
